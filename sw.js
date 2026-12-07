@@ -1,5 +1,5 @@
 const PREFIX='nova-cache:'+self.registration.scope+':';
-const V=PREFIX+'v3';
+const V=PREFIX+'v4';
 const FILES=['./','./index.html','./db.js','./config.js','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
 const root=new URL(self.registration.scope);
 self.addEventListener('install',event=>{
