@@ -1,10 +1,29 @@
-const V='nova-v2';
+const PREFIX='nova-cache:'+self.registration.scope+':';
+const V=PREFIX+'v3';
 const FILES=['./','./index.html','./db.js','./config.js','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
-self.addEventListener('install',e=>{e.waitUntil(caches.open(V).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting()));});
-self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==V).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});
-self.addEventListener('fetch',e=>{
-  const r=e.request;
-  if(r.method!=='GET'||new URL(r.url).origin!==location.origin)return;
-  e.respondWith(fetch(r,{cache:'no-cache'}).then(res=>{const cp=res.clone();caches.open(V).then(c=>c.put(r,cp));return res;})
-    .catch(()=>caches.match(r).then(m=>m||caches.match('./index.html'))));
+const root=new URL(self.registration.scope);
+self.addEventListener('install',event=>{
+  event.waitUntil(caches.open(V).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting()));
+});
+self.addEventListener('activate',event=>{
+  event.waitUntil(caches.keys().then(keys=>Promise.all(keys
+    .filter(key=>key!==V&&(key.startsWith(PREFIX)||key==='nova-v2')).map(key=>caches.delete(key))))
+    .then(()=>self.clients.claim()));
+});
+self.addEventListener('fetch',event=>{
+  const request=event.request,u=new URL(request.url);
+  if(request.method!=='GET'||u.origin!==root.origin||!u.pathname.startsWith(root.pathname))return;
+  event.respondWith((async()=>{
+    const cache=await caches.open(V);
+    try{
+      const response=await fetch(request,{cache:'no-cache'});
+      if(response.ok)try{await cache.put(request,response.clone());}catch{}
+      return response;
+    }catch{
+      const existing=await cache.match(request);
+      if(existing)return existing;
+      if(request.mode==='navigate')return await cache.match('./index.html')||Response.error();
+      return Response.error();
+    }
+  })());
 });
