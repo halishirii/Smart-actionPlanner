@@ -438,7 +438,15 @@ nav.nav button .i{width:20px;height:20px}
     <button type="button" data-go="planner" data-rules>بازه و قواعد برنامه</button>
   </div>
   <div class="card nova-settings">
-    <h3>دیتابیس و نسخه‌ها</h3><p class="hint">خروجی اکسل، تاریخچهٔ تغییرات و نسخه‌های ذخیره‌شده.</p>
+    <h3>دیتابیس و نسخه‌ها</h3>
+    <label class="f" for="novaDatabase">دیتابیس فعال</label>
+    <select id="novaDatabase"></select>
+    <p class="hint">فهرست پزشکان، ویرایش‌ها و ویزیت‌های ثبت‌شده برای هر دیتابیس جدا هستند.</p>
+    <div class="row">
+      <button type="button" id="addDatabase">افزودن دیتابیس از اکسل</button>
+      <input type="file" id="databaseFile" accept=".xlsx" hidden />
+    </div>
+    <p class="hint" id="databaseMessage" role="status">فایل و داده‌های واردشده فقط در همین مرورگر می‌مانند. فایل اصلی را نگه دارید.</p>
     <button type="button" data-go="versions">دیدن نسخه‌ها <span class="nova-inline-badge" id="settingsBadge" hidden></span></button>
   </div>
   <p class="warn">اگر روز حضور پزشک ثبت نشده، ویزیت را قبل از مراجعه با مرکز هماهنگ کنید.</p>
@@ -639,10 +647,24 @@ nav.nav button .i{width:20px;height:20px}
 const PRISTINE = document.documentElement.outerHTML;
 /* ======================== داده ======================== */
 const FIELDS = ["name", "medical_code", "specialty", "province", "city", "district", "address", "visit_days"];
-const LINEAGE = "nova-2026-11-23";
+const DEFAULT_LINEAGE = "nova-2026-11-23";
+const DB_REGISTRY = "nova_database_registry_v1", DB_ACTIVE = "nova_database_active_v1";
+const profileKey = id => "nova_database_data_v1_" + id;
+const readLocal = (k, fallback) => {
+  try { return JSON.parse(localStorage.getItem(k)) ?? fallback; } catch { return fallback; }
+};
+const listed = readLocal(DB_REGISTRY, []);
+const profiles = (Array.isArray(listed) ? listed : []).filter(x => x && /^local-[a-f0-9]{32}$/.test(x.id) && typeof x.label === "string");
+let activeId;
+try { activeId = localStorage.getItem(DB_ACTIVE); } catch {}
+const selectedProfile = profiles.find(x => x.id === activeId);
+const selectedData = selectedProfile && readLocal(profileKey(selectedProfile.id), null);
+const PROFILE = selectedData && Array.isArray(selectedData.rows) && selectedData.rows.length ? selectedProfile : null;
+const LINEAGE = PROFILE ? PROFILE.id : DEFAULT_LINEAGE;
+const CODE_LABEL = PROFILE && selectedData.codeType === "internal" ? "کد پزشک" : "کد نظام پزشکی";
 const EMB = null; /*@emb*/
 const IMP = (() => { try { const x = JSON.parse(localStorage.getItem("nova_import_" + LINEAGE)); return x && Array.isArray(x.rows) && x.version > (EMB ? EMB.version : 0) ? x : null; } catch (e) { return null; } })();
-const EXT = window.NOVA_DB || IMP || EMB;
+const EXT = (PROFILE && selectedData) || window.NOVA_DB || IMP || EMB;
 if (!EXT) { document.body.innerHTML = '<p style="padding:24px;font:16px Tahoma;direction:rtl">فایل db.js کنار برنامه پیدا نشد.</p>'; throw new Error("no db"); }
 const DATA = EXT.rows.map(r => Object.fromEntries(FIELDS.map((f, k) => [f, r[k]])));
 const BASE_VERSION = EXT.version;
@@ -753,27 +775,45 @@ const geoKey = g => `${g.prov}|${g.city}|${String(g.dn ?? 99).padStart(2, "0")}|
 /* ======================== خواندن فایل ======================== */
 async function inflateRaw(u8) {
   const s = new Blob([u8]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-  return new Uint8Array(await new Response(s).arrayBuffer());
+  const reader = s.getReader();
+  const chunks = []; let total = 0;
+  try {
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > 16 * 1024 * 1024) { await reader.cancel(); throw new Error("اندازهٔ برگهٔ اکسل بیش از حد مجاز است."); }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  return new Uint8Array(await new Blob(chunks).arrayBuffer());
 }
 async function unzip(buf) {
   const u8 = new Uint8Array(buf), dv = new DataView(buf);
   let e = u8.length - 22;
-  while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
-  if (e < 0) throw new Error("فایل اکسل معتبر نیست.");
-  const n = dv.getUint16(e + 10, true); let p = dv.getUint32(e + 16, true); const out = {};
+  const lower = Math.max(0, e - 65535);
+  while (e >= lower && (dv.getUint32(e, true) !== 0x06054b50 || e + 22 + dv.getUint16(e + 20, true) !== u8.length)) e--;
+  if (e < lower) throw new Error("فایل اکسل معتبر نیست.");
+  const n = dv.getUint16(e + 10, true); let p = dv.getUint32(e + 16, true); const out = Object.create(null);
+  if (n > 2048) throw new Error("تعداد بخش‌های اکسل بیش از حد مجاز است.");
   for (let i = 0; i < n; i++) {
-    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    if (p + 46 > e || dv.getUint32(p, true) !== 0x02014b50) throw new Error("فایل اکسل معتبر نیست.");
     const method = dv.getUint16(p + 10, true), cs = dv.getUint32(p + 20, true);
     const nl = dv.getUint16(p + 28, true), el = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), lo = dv.getUint32(p + 42, true);
     const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
     p += 46 + nl + el + cl;
+    if (lo + 30 > u8.length || dv.getUint32(lo, true) !== 0x04034b50) throw new Error("فایل اکسل معتبر نیست.");
     const ds = lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true);
+    if (ds + cs > u8.length) throw new Error("فایل اکسل معتبر نیست.");
     out[name] = { method, raw: u8.subarray(ds, ds + cs) };
   }
   return out;
 }
-const entryText = async en => new TextDecoder().decode(en.method === 0 ? en.raw : await inflateRaw(en.raw));
-async function parseXlsx(buf) {
+const entryText = async en => {
+  if (![0, 8].includes(en.method) || en.raw.length > 16 * 1024 * 1024) throw new Error("فشرده‌سازی فایل اکسل پشتیبانی نمی‌شود.");
+  return new TextDecoder().decode(en.method === 0 ? en.raw : await inflateRaw(en.raw));
+};
+async function parseXlsx(buf, roster = false) {
   const z = await unzip(buf);
   const P = new DOMParser();
   const ss = [];
@@ -781,9 +821,24 @@ async function parseXlsx(buf) {
     const d = P.parseFromString(await entryText(z["xl/sharedStrings.xml"]), "application/xml");
     for (const si of d.getElementsByTagName("si")) ss.push([...si.getElementsByTagName("t")].map(t => t.textContent).join(""));
   }
-  const sheetKey = Object.keys(z).filter(k => /^xl\/worksheets\/sheet\d+\.xml$/.test(k)).sort((a, b) => parseInt(a.match(/\d+/)[0]) - parseInt(b.match(/\d+/)[0]))[0];
+  let sheetKey = Object.keys(z).filter(k => /^xl\/worksheets\/sheet\d+\.xml$/.test(k)).sort((a, b) => parseInt(a.match(/\d+/)[0]) - parseInt(b.match(/\d+/)[0]))[0];
+  if (roster) {
+    const bookKey = "xl/workbook.xml", relKey = "xl/_rels/workbook.xml.rels";
+    if (!z[bookKey] || !z[relKey]) throw new Error("ساختار فایل اکسل معتبر نیست.");
+    const book = P.parseFromString(await entryText(z[bookKey]), "application/xml");
+    const rels = P.parseFromString(await entryText(z[relKey]), "application/xml");
+    const sheets = [...book.getElementsByTagNameNS("*", "sheet")];
+    const sheet = ["پزشکان", "دیتابیس"].map(name => sheets.find(x => norm(x.getAttribute("name")) === name)).find(Boolean);
+    if (!sheet) throw new Error("برگهٔ «پزشکان» یا «دیتابیس» در فایل پیدا نشد.");
+    const rid = sheet.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id");
+    const relation = [...rels.getElementsByTagNameNS("*", "Relationship")].find(x => x.getAttribute("Id") === rid && x.getAttribute("Type")?.endsWith("/worksheet") && x.getAttribute("TargetMode") !== "External");
+    const path = relation?.getAttribute("Target") || "";
+    sheetKey = path.startsWith("/") ? path.slice(1) : "xl/" + path;
+    if (!/^xl\/worksheets\/[A-Za-z0-9_.-]+\.xml$/.test(sheetKey) || !z[sheetKey]) throw new Error("برگهٔ پزشکان قابل خواندن نیست.");
+  }
   if (!sheetKey) throw new Error("برگه‌ای در فایل پیدا نشد.");
   const d = P.parseFromString(await entryText(z[sheetKey]), "application/xml");
+  if (d.querySelector("parsererror")) throw new Error("محتوای برگهٔ اکسل معتبر نیست.");
   const colIdx = ref => { let n = 0; for (const ch of ref.replace(/\d+/g, "")) n = n * 26 + ch.charCodeAt(0) - 64; return n - 1; };
   const rows = [];
   for (const row of d.getElementsByTagName("row")) {
@@ -794,7 +849,8 @@ async function parseXlsx(buf) {
       if (t === "s" && v) val = ss[+v.textContent] ?? "";
       else if (t === "inlineStr") val = [...c.getElementsByTagName("t")].map(x => x.textContent).join("");
       else if (v) { val = v.textContent; if (t !== "str" && /^-?\d+\.0+$/.test(val)) val = val.replace(/\.0+$/, ""); }
-      arr[colIdx(c.getAttribute("r"))] = val;
+      const ref = c.getAttribute("r") || "";
+      if (/^[A-Z]{1,3}[1-9][0-9]*$/.test(ref)) arr[colIdx(ref)] = val;
     }
     rows.push(Array.from(arr, x => x ?? ""));
   }
@@ -859,7 +915,7 @@ function matchEntries(entries) {
     if (!rec && e.name) {
       const c = byName.get(nameKey(e.name));
       if (c && c.length === 1) { rec = c[0]; why = ""; }
-      else if (c && c.length > 1) why = "نام تکراری است؛ کد نظام پزشکی لازم است";
+      else if (c && c.length > 1) why = `نام تکراری است؛ ${CODE_LABEL} لازم است`;
       else if (!why) why = "نام در دیتابیس نیست";
     }
     if (!rec) { unmatched.push({ label: e.name || e.code, why }); continue; }
@@ -1163,13 +1219,13 @@ function renderPlan(plan, o) {
 $("xlsx").onclick = () => {
   if (!LAST_PLAN) return;
   const { plan } = LAST_PLAN;
-  const head = ["ردیف", "تاریخ شمسی", "روز هفته", "نام پزشک", "کد نظام پزشکی", "تخصص", "استان", "شهر", "منطقه", "آدرس", "روزهای حضور", "اولویت", "توضیح"];
+  const head = ["ردیف", "تاریخ شمسی", "روز هفته", "نام پزشک", CODE_LABEL, "تخصص", "استان", "شهر", "منطقه", "آدرس", "روزهای حضور", "اولویت", "توضیح"];
   const rows = [head]; let n = 0;
   for (const d of plan.days) for (const v of d.visits) {
     const r = v.d.rec;
     rows.push([fa(++n), fa(fmtJ(d.ord)), WD[d.w], r.name, r.medical_code, r.specialty, r.province, r.city, r.district, r.address, v.d.daysText || "نامشخص", v.high ? "بالا" : "عادی", v.round > 1 ? "ویزیت مجدد" : ""]);
   }
-  const un = [["نام پزشک", "کد نظام پزشکی", "دلیل"], ...plan.unplanned.map(u => [u.d.rec.name, u.d.rec.medical_code, u.why])];
+  const un = [["نام پزشک", CODE_LABEL, "دلیل"], ...plan.unplanned.map(u => [u.d.rec.name, u.d.rec.medical_code, u.why])];
   download(makeXlsx([
     { name: "اکشن‌پلن", rows, widths: [6, 13, 11, 26, 14, 14, 12, 12, 11, 60, 22, 9, 12] },
     { name: "چیده نشده", rows: un, widths: [26, 14, 60] },
@@ -1202,7 +1258,7 @@ function renderDb() {
   $("prev").disabled = page === 0; $("next").disabled = page >= pages - 1;
 }
 function downloadCsv() {
-  const head = ["نام پزشک", "کد نظام پزشکی", "تخصص", "استان", "شهر", "منطقه", "آدرس", "روزهای حضور"];
+  const head = ["نام پزشک", CODE_LABEL, "تخصص", "استان", "شهر", "منطقه", "آدرس", "روزهای حضور"];
   const cell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const lines = [head.map(cell).join(",")].concat(view.map(r => FIELDS.map(k => cell(r[k])).join(",")));
   download(new Blob(["﻿" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" }), "doctors.csv");
@@ -1217,7 +1273,7 @@ $("csv").onclick = downloadCsv;
 /* ======================== پروفایل، ویرایش و نسخه‌ها ======================== */
 const FLD = [
   { k: "name", l: "نام پزشک", lock: 1 },
-  { k: "medical_code", l: "کد نظام پزشکی", lock: 1 },
+  { k: "medical_code", l: CODE_LABEL, lock: 1 },
   { k: "specialty", l: "تخصص", list: 1 },
   { k: "province", l: "استان", list: 1 },
   { k: "city", l: "شهر", list: 1 },
@@ -1269,7 +1325,7 @@ function renderProfile() {
   const { rec, o, edit } = PROF;
   const first = (rec.name || "").replace(/^دکتر\s*/, "").trim()[0] || "د";
   let h = `<div class="grab"></div><div class="shead"><div class="avatar">${esc(first)}</div>
-    <div style="min-width:0"><h2>${esc(rec.name)}</h2><div class="sub"><span class="chip acc">کد نظام پزشکی ${esc(rec.medical_code)}</span>${rec.specialty ? `<span class="chip">${esc(rec.specialty)}</span>` : ""}</div></div>
+    <div style="min-width:0"><h2>${esc(rec.name)}</h2><div class="sub"><span class="chip acc">${CODE_LABEL} ${esc(rec.medical_code)}</span>${rec.specialty ? `<span class="chip">${esc(rec.specialty)}</span>` : ""}</div></div>
     <button class="ibtn x" data-act="close" aria-label="بستن">${IC.x}</button></div>`;
   if (!edit) {
     h += `<div class="kv">` + FLD.map(f => `<div class="it" data-f="${f.k}"><small>${f.l}</small><div>${rec[f.k] ? esc(rec[f.k]) : '<span class="count">ثبت نشده</span>'}</div></div>`).join("") + `</div>`;
@@ -1277,7 +1333,7 @@ function renderProfile() {
     if (hist.length) h += `<div class="hist"><h3>آخرین تغییرات این پزشک</h3>` + hist.map(e => `<div class="vr"><span class="chip acc">نسخه ${fa(e.ver)}</span> <span class="count">${fmtTs(e.ts)}</span><br>${esc(labOf(e.field))}: <span class="old">${esc(e.old || "—")}</span> ← <span class="nw">${esc(e.new || "—")}</span></div>`).join("") + `</div>`;
     h += `<div class="sbar"><button class="primary" data-act="edit">${IC.edit} ویرایش اطلاعات</button><button data-act="close">بستن</button></div>`;
   } else {
-    h += `<p class="hint" style="margin:0 0 12px">نام و کد نظام پزشکی قابل ویرایش نیستند. بقیه‌ی فیلدها را تغییر دهید و «بررسی و ذخیره» را بزنید؛ پیش از اعمال، تأیید گرفته می‌شود.</p>`;
+    h += `<p class="hint" style="margin:0 0 12px">نام و ${CODE_LABEL} قابل ویرایش نیستند. بقیه‌ی فیلدها را تغییر دهید و «بررسی و ذخیره» را بزنید؛ پیش از اعمال، تأیید گرفته می‌شود.</p>`;
     h += FLD.map(f => {
       const v = rec[f.k] ?? "";
       if (f.lock) return `<div class="fld"><label class="f">${f.l}<span class="lk">(غیرقابل ویرایش)</span></label><input value="${esc(v)}" disabled /></div>`;
@@ -1384,7 +1440,7 @@ const exportedVer = () => Math.max(BASE_VERSION, parseInt(lsGet(LSX)) || 0);
 const pendingCount = () => Math.max(0, VER - exportedVer());
 function updateChrome() {
   $("verChip").textContent = "نسخه " + fa(VER);
-  $("hdrSub").textContent = `${fa(DATA.length.toLocaleString("en"))} پزشک • بدون نیاز به اینترنت`;
+  $("hdrSub").textContent = `${fa(DATA.length.toLocaleString("en"))} پزشک • ${PROFILE ? PROFILE.label : "دیتابیس اصلی"}`;
   const p = pendingCount(), b = $("vBadge");
   b.hidden = !p; b.textContent = fa(p); $("settingsBadge").hidden=!p; $("settingsBadge").textContent=fa(p);
   $("lsWarn").hidden = LS_OK;
@@ -1410,6 +1466,7 @@ const OPEN = new Set();
 const MISS = [["specialty", "تخصص"], ["province", "استان"], ["city", "شهر"], ["address", "آدرس"]];
 const isIncomplete = r => MISS.some(([k]) => !r[k]);
 function netLinks(r) {
+  if (PROFILE) return "";
   const q = [r.name, r.specialty, r.city].filter(Boolean).join(" ");
   const g = t => "https://www.google.com/search?q=" + encodeURIComponent(t);
   const L = [["جستجو در گوگل", g(q)], ["صفحه‌ی نوبت‌دهی", g(`${r.name} ${r.city || ""} site:paziresh24.com OR site:nobat.ir`)], ["نقشه و آدرس", "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(r.address ? r.name + " " + r.address : q)]];
@@ -1456,9 +1513,9 @@ $("vq").addEventListener("input", renderVersions);
 /* ---- خروجی‌ها ---- */
 function exportXlsx() {
   const last = new Map(); LOG.forEach(e => last.set(e.code, e.ver));
-  const head = ["نام پزشک", "کد نظام پزشکی", "تخصص", "استان", "شهر", "منطقه", "آدرس", "روزهای حضور", "نسخه‌ی آخرین تغییر"];
+  const head = ["نام پزشک", CODE_LABEL, "تخصص", "استان", "شهر", "منطقه", "آدرس", "روزهای حضور", "نسخه‌ی آخرین تغییر"];
   const rows = [head].concat(DATA.map(r => FIELDS.map(f => r[f] ?? "").concat([last.has(r.medical_code) ? String(last.get(r.medical_code)) : ""])));
-  const ch = [["نسخه", "تاریخ شمسی", "ساعت", "کد نظام پزشکی", "نام پزشک", "فیلد", "مقدار قبلی", "مقدار جدید", "یادداشت"]];
+  const ch = [["نسخه", "تاریخ شمسی", "ساعت", CODE_LABEL, "نام پزشک", "فیلد", "مقدار قبلی", "مقدار جدید", "یادداشت"]];
   LOG.slice().sort((a, b) => a.ver - b.ver).forEach(e => {
     const d = new Date(e.ts), o = Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY);
     ch.push([String(e.ver), fmtJ(o), pad2(d.getHours()) + ":" + pad2(d.getMinutes()), e.code, e.name, labOf(e.field), e.old ?? "", e.new ?? "", e.note || ""]);
@@ -1484,7 +1541,7 @@ function exportDb() {
 }
 function exportStale() {
   const st = readStale().sort((a, b) => a.ts - b.ts);
-  const ch = [["نسخه‌ی پایه‌ی آن زمان", "تاریخ شمسی", "ساعت", "کد نظام پزشکی", "نام پزشک", "فیلد", "مقدار قبلی", "مقدار جدید", "یادداشت"]];
+  const ch = [["نسخه‌ی پایه‌ی آن زمان", "تاریخ شمسی", "ساعت", CODE_LABEL, "نام پزشک", "فیلد", "مقدار قبلی", "مقدار جدید", "یادداشت"]];
   st.forEach(e => { const d = new Date(e.ts), o = Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY); ch.push([String(e.base ?? ""), fmtJ(o), pad2(d.getHours()) + ":" + pad2(d.getMinutes()), e.code, e.name, labOf(e.field), e.old ?? "", e.new ?? "", e.note || ""]); });
   download(makeXlsx([{ name: "تغییرات اعمال‌نشده", rows: ch, widths: [12, 13, 8, 14, 26, 14, 40, 40, 30] }]), "NOVA-unapplied-changes.xlsx");
 }
@@ -1535,6 +1592,89 @@ $("resetLocal").onclick = () => {
   c.sheet.onclick = e => { const b = e.target.closest("[data-act]"); if (!b) return; if (b.dataset.act === "ok") { lsSet(LSK, "[]"); lsSet("nova_import_" + LINEAGE, ""); lsSet(LSX, String(BASE_VERSION)); location.reload(); } else c.close(); };
 };
 window.addEventListener("beforeunload", e => { if (!LS_OK && pendingCount()) { e.preventDefault(); e.returnValue = ""; } });
+
+/* ---- دیتابیس‌های محلی ---- */
+function rowsToRoster(rows) {
+  const findHeader = r => {
+    const h = r.map(norm);
+    const pick = (...keys) => h.findIndex(v => keys.includes(v));
+    const medical = pick("کد نظام پزشکی", "شماره نظام پزشکی", "medical_code");
+    const internal = pick("کد پزشک", "doctor_code");
+    return { name: pick("نام پزشک", "نام", "name"), code: medical < 0 ? internal : medical,
+      codeType: medical < 0 ? "internal" : "medical", specialty: pick("تخصص", "specialty"),
+      province: pick("استان", "province"), city: pick("شهر", "city"), district: pick("منطقه", "district"),
+      address: pick("آدرس اصلی", "آدرس", "نشانی", "address"),
+      days: pick("روزهای حضور", "روز حضور", "visit_days") };
+  };
+  const header = rows.slice(0, 15).findIndex(r => { const h = findHeader(r); return h.name >= 0 && h.code >= 0; });
+  if (header < 0) throw new Error("ستون‌های نام پزشک و کد پزشک یا نظام پزشکی پیدا نشدند.");
+  const h = findHeader(rows[header]);
+  const dataset = rows.slice(header + 1).filter(r => r.some(c => c.trim())).map(r => {
+    const get = i => (r[i] || "").trim();
+    const code = norm(get(h.code)).replace(/\.0+$/, "");
+    if (!/^[0-9]{1,24}$/.test(code)) throw new Error("یک یا چند کد پزشک معتبر نیست.");
+    return [get(h.name), code.replace(/^0+(?=\d)/, ""), ...[h.specialty, h.province, h.city, h.district, h.address, h.days].map(get)];
+  });
+  if (dataset.length > 10000 || dataset.some(r => r.some(v => v.length > 3000))) throw new Error("فهرست پزشکان بیش از حد بزرگ است.");
+  const result = {version: 1, rows: dataset, history: [], codeType: h.codeType};
+  if (validateDb(result)) throw new Error("نام یا کد نامعتبر یا تکراری در برگهٔ پزشکان وجود دارد.");
+  return result;
+}
+const dbSelect = $("novaDatabase");
+dbSelect.add(new Option("دیتابیس اصلی", ""));
+for (const p of profiles) dbSelect.add(new Option(p.label, p.id));
+dbSelect.value = PROFILE?.id || "";
+if (PROFILE && CODE_LABEL === "کد پزشک") {
+  for (const node of document.querySelectorAll("#tab-db small,#tab-db p.hint,#tab-planner label.f")) {
+    if (node.childNodes.length === 1 && node.textContent.includes("کد نظام پزشکی")) node.textContent = node.textContent.replaceAll("کد نظام پزشکی",CODE_LABEL);
+  }
+  for (const id of ["q","quickQuery"]) $(id).placeholder = $(id).placeholder.replaceAll("کد نظام پزشکی",CODE_LABEL);
+}
+if (PROFILE) $("vHint").textContent = "این دیتابیس خصوصی است. خروجی را برای پشتیبان پیش خودتان نگه دارید؛ در مخزن عمومی منتشر نکنید.";
+const dbMessage = msg => { $("databaseMessage").textContent = msg; };
+function chooseDb(id) {
+  if (!lsSet(DB_ACTIVE, id)) return false;
+  history.replaceState(null, "", "#database");
+  location.reload();
+  return true;
+}
+dbSelect.onchange = () => {
+  if ((!LS_OK && pendingCount()) || !chooseDb(dbSelect.value)) {
+    dbSelect.value = PROFILE?.id || "";
+    dbMessage("تغییر دیتابیس ذخیره نشد؛ اول از تغییرات فعلی خروجی بگیرید.");
+  }
+};
+$("addDatabase").onclick = () => $("databaseFile").click();
+$("databaseFile").onchange = async ev => {
+  const file = ev.target.files[0]; ev.target.value = "";
+  if (!file) return;
+  if ((!LS_OK && pendingCount()) || !/\.xlsx$/i.test(file.name) || file.size > 5*1024*1024) {
+    dbMessage("اکسل با پسوند xlsx و حداکثر ۵ مگابایت انتخاب کنید؛ قبل از خروج، تغییرات ذخیره‌نشده را خروجی بگیرید.");
+    return;
+  }
+  $("addDatabase").disabled = dbSelect.disabled = true;
+  dbMessage("در حال خواندن فایل روی همین دستگاه…");
+  try {
+    const data = rowsToRoster(await parseXlsx(await file.arrayBuffer(), true));
+    const id = "local-" + Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,"0")).join("");
+    const label = file.name.replace(/\.xlsx$/i, "").trim().slice(0, 70) || "دیتابیس اکسل";
+    const current = readLocal(DB_REGISTRY, []);
+    const next = [...(Array.isArray(current) ? current : []), {id,label}];
+    if (!lsSet(profileKey(id), JSON.stringify(data))) throw new Error("فضای ذخیرهٔ مرورگر کافی نیست؛ دیتابیس فعلی تغییر نکرد.");
+    if (!lsSet(DB_REGISTRY, JSON.stringify(next))) {
+      try { localStorage.removeItem(profileKey(id)); } catch {}
+      throw new Error("فهرست دیتابیس‌ها ذخیره نشد.");
+    }
+    dbSelect.add(new Option(label,id));
+    if (!chooseDb(id)) {
+      dbMessage("دیتابیس اضافه شد. برای فعال‌کردن آن از فهرست بالا انتخابش کنید.");
+    }
+  } catch (err) {
+    dbMessage(err instanceof Error && /[آ-ی]/.test(err.message) ? err.message : "خواندن اکسل ممکن نبود؛ فایل .xlsx سالم را دوباره انتخاب کنید.");
+  } finally {
+    $("addDatabase").disabled = dbSelect.disabled = false;
+  }
+};
 
 /* ---- تم ---- */
 const THEMES = ["auto", "light", "dark", "blue", "pink"];
@@ -1711,6 +1851,7 @@ document.addEventListener("click",e=>{
   }
 });
 refreshNovaViews();
+if (location.hash === "#database") { showTab("settings"); history.replaceState(null, "", location.pathname + location.search); }
 
 /* Copyright (c) 2026 halishirii. All rights reserved. */
 </script>
